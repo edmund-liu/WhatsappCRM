@@ -3,6 +3,11 @@
   'use strict';
 
   const $app = document.getElementById('app');
+  // Image load errors don't bubble, so listen in the capture phase.
+  document.addEventListener('error', (e) => {
+    if (e.target.classList?.contains('bubble-img')) e.target.classList.add('broken');
+  }, true);
+
   let state = {
     token: localStorage.getItem('token') || null,
     user: JSON.parse(localStorage.getItem('user') || 'null'),
@@ -99,6 +104,7 @@
   // stream drops repeatedly we fall back to polling.
   let pollTimer = null;
   let sseFailures = 0;
+  let streamRetry = null;
   // Keep SLA countdowns ticking in place without re-rendering anything.
   setInterval(() => { if (state.token) tickSla(); }, 15000);
 
@@ -129,12 +135,26 @@
       const cfg = await api('/config');
       if (cfg.serverless) { startPolling(); return; }
     } catch { /* fall through to SSE */ }
-    if (es) es.close();
-    es = new EventSource('/api/events?token=' + encodeURIComponent(state.token));
-    es.onopen = () => { sseFailures = 0; };
-    es.onerror = () => {
-      if (++sseFailures >= 3) { es.close(); es = null; startPolling(); }
+    await openStream();
+  }
+
+  // Each connection needs a fresh one-minute ticket, so reconnect by hand
+  // rather than letting EventSource retry the old URL.
+  async function openStream() {
+    clearTimeout(streamRetry);
+    if (es) { es.close(); es = null; }
+    if (!state.token) return;
+    const retry = () => {
+      if (es) { es.close(); es = null; }
+      if (!state.token) return;
+      if (++sseFailures >= 3) return startPolling();
+      streamRetry = setTimeout(openStream, 2000);
     };
+    let ticket;
+    try { ({ ticket } = await api('/events/ticket', { method: 'POST' })); } catch { return retry(); }
+    es = new EventSource('/api/events?ticket=' + encodeURIComponent(ticket));
+    es.onopen = () => { sseFailures = 0; };
+    es.onerror = retry;
     const refreshInbox = async () => {
       if (state.route !== 'inbox') return;
       await updateInbox().catch(() => {});
@@ -693,7 +713,7 @@
               const isAudio = m.type === 'audio';
               const media = !m.media_url ? '' : isAudio
                 ? `<div class="bubble-audio-row">🎤<audio class="bubble-audio" controls preload="metadata" src="${esc(m.media_url)}"></audio></div>`
-                : `<img class="bubble-img" src="${esc(m.media_url)}" alt="" loading="lazy" onerror="this.classList.add('broken')" />`;
+                : `<img class="bubble-img" src="${esc(m.media_url)}" alt="" loading="lazy" />`;
               return `<div class="bubble ${m.direction}${first ? ' first' : ''}${media && !isAudio ? ' has-img' : ''}">
                 ${senderLabel}
                 ${media}
@@ -847,7 +867,7 @@
         ${(() => {
           const fields = c.fields || [];
           const attrs = c.contact_attributes || {};
-          const rows = fields.filter((f) => attrs[f.key]).map((f) => `<div class="cp-row"><span>${esc(f.label)}</span><span>${f.type === 'url' ? `<a href="${esc(attrs[f.key])}" target="_blank" rel="noopener">link</a>` : esc(attrs[f.key])}</span></div>`);
+          const rows = fields.filter((f) => attrs[f.key]).map((f) => `<div class="cp-row"><span>${esc(f.label)}</span><span>${f.type === 'url' && /^https?:\/\//i.test(attrs[f.key]) ? `<a href="${esc(attrs[f.key])}" target="_blank" rel="noopener">link</a>` : esc(attrs[f.key])}</span></div>`);
           return rows.length ? `<div class="cp-section"><div class="cp-label">Account details</div>${rows.join('')}</div>` : '';
         })()}
         <div class="cp-section" id="cp-external" data-conv="${c.id}" hidden></div>
@@ -2009,6 +2029,8 @@
         <label class="field">Access token ${s.wa_access_token_set ? '<span class="badge green">set</span>' : '<span class="badge gray">not set</span>'}
           <input class="input" id="st-token" type="password" placeholder="Paste a new token to replace" /></label>
         <label class="field">Webhook verify token <input class="input" id="st-verify" value="${esc(s.wa_verify_token)}" placeholder="Any secret string; also enter it in Meta's webhook config" /></label>
+        <label class="field">App secret ${s.wa_app_secret_set ? '<span class="badge green">set</span>' : '<span class="badge red">not set — anyone can post fake messages to your webhook</span>'}
+          <input class="input" id="st-appsecret" type="password" placeholder="Meta app dashboard → App settings → Basic → App secret" /></label>
         <div class="muted">Point Meta's webhook to <span class="mono">https://your-domain/webhook/whatsapp</span></div>
       </div>
       <div class="card">
@@ -2164,6 +2186,7 @@
           wa_waba_id: document.getElementById('st-wabaid').value.trim(),
           wa_access_token: document.getElementById('st-token').value.trim() || undefined,
           wa_verify_token: document.getElementById('st-verify').value.trim(),
+          wa_app_secret: document.getElementById('st-appsecret').value.trim() || undefined,
           anthropic_api_key: document.getElementById('st-anthropic').value.trim() || undefined,
           data_webhook_url: document.getElementById('st-datawebhook').value.trim(),
           data_webhook_secret: document.getElementById('st-datasecret').value.trim() || undefined,
@@ -2173,7 +2196,7 @@
     });
 
     // Toggling a day enables/disables its time inputs.
-    $main.querySelectorAll('.hours-row').forEach((row) => {
+    $main.querySelectorAll('.hours-row[data-day]').forEach((row) => {
       row.querySelector('.day-toggle').addEventListener('change', (e) => {
         row.querySelector('.day-open').disabled = !e.target.checked;
         row.querySelector('.day-close').disabled = !e.target.checked;
@@ -2182,7 +2205,7 @@
 
     document.getElementById('bh-save').addEventListener('click', async () => {
       const schedule = {};
-      $main.querySelectorAll('.hours-row').forEach((row) => {
+      $main.querySelectorAll('.hours-row[data-day]').forEach((row) => {
         const day = row.dataset.day;
         const on = row.querySelector('.day-toggle').checked;
         schedule[day] = on ? { open: row.querySelector('.day-open').value, close: row.querySelector('.day-close').value } : null;

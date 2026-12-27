@@ -6,6 +6,7 @@
 // message so the AI answers from your own curated answers.
 import db from '../db.js';
 import { embedBatch, embedOne, cosineSim } from './embeddings.js';
+import { fetchPublicText } from './safeFetch.js';
 
 const MAX_CHUNK = 900;   // ~200 tokens per chunk
 const MIN_CHUNK = 40;
@@ -136,12 +137,12 @@ export async function mineConversations({ createdBy, limit = 200 } = {}) {
 export async function ingestUrl({ url, createdBy }) {
   let res;
   try {
-    res = await fetch(url, { headers: { 'user-agent': 'WhatsAppCRM-KnowledgeBot/1.0' }, redirect: 'follow' });
+    res = await fetchPublicText(url, { headers: { 'user-agent': 'WhatsAppCRM-KnowledgeBot/1.0' } });
   } catch (err) {
     throw new Error(`Could not fetch the URL: ${err.message}`);
   }
   if (!res.ok) throw new Error(`Fetch failed (HTTP ${res.status}) for ${url}`);
-  const html = await res.text();
+  const html = res.text;
   const text = html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')

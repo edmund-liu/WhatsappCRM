@@ -103,6 +103,8 @@ export async function sendMedia(toWaId, { type, link, caption = '' }) {
 export async function downloadMediaById(mediaId, uploadsDir) {
   const token = await getSetting('wa_access_token');
   if (!token) throw new Error('No access token configured');
+  // The id becomes part of a URL and a filename.
+  if (!/^[A-Za-z0-9_-]+$/.test(String(mediaId))) throw new Error('Invalid media id');
   const metaRes = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${mediaId}`, {
     headers: { Authorization: `Bearer ${token}` },
   });

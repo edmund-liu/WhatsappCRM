@@ -8,45 +8,44 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import db from '../db.js';
 import { handleInboundMessage } from '../services/inbound.js';
+import { rateLimiter, clientIp } from '../services/rateLimit.js';
 
 const router = Router();
 
-// Tiny in-memory rate limiter (per IP): 30 messages / minute.
-const hits = new Map();
-function rateLimited(ip) {
-  const now = Date.now();
-  const rec = hits.get(ip) || { n: 0, ts: now };
-  if (now - rec.ts > 60000) { rec.n = 0; rec.ts = now; }
-  rec.n++; hits.set(ip, rec);
-  return rec.n > 30;
-}
+// Per visitor address, per minute. Polling is one request every 3 seconds, and
+// several visitors can share an address.
+const perMinute = (max) => {
+  const limiter = rateLimiter({ max, windowMs: 60000 });
+  return (req, res, next) => (limiter.over(clientIp(req))
+    ? res.status(429).json({ error: 'Too many requests, please slow down.' })
+    : next());
+};
+const cleanName = (name) => (typeof name === 'string' ? name.trim().slice(0, 60) : '') || null;
 
 // Start (or resume) a visitor session. The returned id is the contact's wa_id
 // on the webchat channel; the visitor keeps it in localStorage.
-router.post('/session', async (req, res) => {
+router.post('/session', perMinute(30), async (req, res) => {
   let sessionId = String(req.body?.session_id || '').trim();
   if (!/^web_[a-f0-9]{24}$/.test(sessionId)) sessionId = 'web_' + crypto.randomBytes(12).toString('hex');
-  const name = String(req.body?.name || '').trim().slice(0, 60) || null;
+  const name = cleanName(req.body?.name);
   const contact = await db.prepare('SELECT id FROM contacts WHERE wa_id = ?').get(sessionId);
   if (contact && name) await db.prepare('UPDATE contacts SET name = COALESCE(name, ?) WHERE id = ?').run(name, contact.id);
   res.json({ session_id: sessionId });
 });
 
 // Visitor sends a message.
-router.post('/message', async (req, res) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
-  if (rateLimited(ip)) return res.status(429).json({ error: 'Too many messages, please slow down.' });
+router.post('/message', perMinute(30), async (req, res) => {
   const sessionId = String(req.body?.session_id || '').trim();
   const text = String(req.body?.text || '').trim().slice(0, 2000);
   if (!/^web_[a-f0-9]{24}$/.test(sessionId)) return res.status(400).json({ error: 'Invalid session' });
   if (!text) return res.status(400).json({ error: 'Message is required' });
-  await handleInboundMessage({ waId: sessionId, name: req.body?.name || null, text, channel: 'webchat' });
+  await handleInboundMessage({ waId: sessionId, name: cleanName(req.body?.name), text, channel: 'webchat' });
   res.json({ ok: true });
 });
 
 // Visitor polls for new messages after `after` (a message id). Returns only
 // their own conversation's customer-visible messages (no internal notes).
-router.get('/poll', async (req, res) => {
+router.get('/poll', perMinute(300), async (req, res) => {
   const sessionId = String(req.query.session_id || '').trim();
   const after = parseInt(req.query.after, 10) || 0;
   if (!/^web_[a-f0-9]{24}$/.test(sessionId)) return res.status(400).json({ error: 'Invalid session' });

@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
 import db, { getSetting, setSetting, computeParamMap, UPLOADS_DIR, SQL } from '../db.js';
-import { signToken, requireAuth, requireAdmin } from '../auth.js';
+import { signToken, signStreamTicket, requireAuth, requireAdmin } from '../auth.js';
 import { emit, sseHandler } from '../services/events.js';
 import { sendText, sendMedia, sendTemplate, buildTemplateParams, renderTemplate as renderTemplateBody, isSandbox, markConversationRead, pullTemplatesFromMeta, pushTemplateToMeta } from '../services/whatsapp.js';
 import { assignConversation, addSystemNote } from '../services/assignment.js';
@@ -21,17 +21,34 @@ import { getCsatConfig, setCsatConfig, maybeSendSurvey } from '../services/csat.
 import { fetchExternalData, isExternalDataConfigured } from '../services/externalData.js';
 import { ingestText, ingestCsv, ingestUrl, mineConversations, retrieve } from '../services/knowledge.js';
 import { SERVERLESS } from '../runtime.js';
+import { rateLimiter, clientIp } from '../services/rateLimit.js';
 
 const router = Router();
 
 // ---------- Auth ----------
+// Only failed attempts count, so normal sign-ins are never throttled.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const loginFailuresPerAccount = rateLimiter({ max: 10, windowMs: LOGIN_WINDOW_MS });
+const loginFailuresPerIp = rateLimiter({ max: 50, windowMs: LOGIN_WINDOW_MS });
+const MIN_PASSWORD = 8;
+const passwordProblem = (p) => (String(p).length < MIN_PASSWORD ? `Password must be at least ${MIN_PASSWORD} characters` : null);
+
 router.post('/auth/login', async (req, res) => {
   const { email, password } = req.body || {};
-  const user = await db.prepare('SELECT * FROM users WHERE email = ?').get(String(email || '').toLowerCase().trim());
+  const address = String(email || '').toLowerCase().trim();
+  const ip = clientIp(req);
+  const account = `${ip}|${address}`;
+  if (loginFailuresPerAccount.blocked(account) || loginFailuresPerIp.blocked(ip)) {
+    return res.status(429).json({ error: 'Too many failed sign-in attempts. Please wait 15 minutes and try again.' });
+  }
+  const user = await db.prepare('SELECT * FROM users WHERE email = ?').get(address);
   if (!user || !bcrypt.compareSync(String(password || ''), user.password_hash)) {
+    loginFailuresPerAccount.record(account);
+    loginFailuresPerIp.record(ip);
     return res.status(401).json({ error: 'Invalid email or password' });
   }
   if (!user.is_active) return res.status(401).json({ error: 'Account disabled' });
+  loginFailuresPerAccount.reset(account);
   res.json({
     token: signToken(user),
     user: { id: user.id, name: user.name, email: user.email, role: user.role, available: user.available, status: user.status || 'online' },
@@ -59,6 +76,7 @@ router.get('/config', async (req, res) => {
 });
 
 // ---------- Events (SSE) ----------
+router.post('/events/ticket', (req, res) => res.json({ ticket: signStreamTicket(req.user) }));
 router.get('/events', sseHandler);
 
 // ---------- Media uploads ----------
@@ -86,6 +104,9 @@ router.post('/uploads', express.raw({ type: () => true, limit: '10mb' }), (req, 
   res.json({ url: `/uploads/${name}`, kind: spec.kind });
 });
 
+// Attachments must be files this server stored, not arbitrary addresses.
+const isUploadPath = (url) => typeof url === 'string' && /^\/uploads\/[A-Za-z0-9_-]+\.[a-z0-9]+$/.test(url);
+
 // ---------- Team (users) ----------
 router.get('/users', async (req, res) => {
   const rows = await db.prepare('SELECT id, name, email, role, is_active, available, status, skills, created_at FROM users ORDER BY id').all();
@@ -95,6 +116,7 @@ router.get('/users', async (req, res) => {
 router.post('/users', requireAdmin, async (req, res) => {
   const { name, email, password, role, skills } = req.body || {};
   if (!name || !email || !password) return res.status(400).json({ error: 'name, email and password are required' });
+  if (passwordProblem(password)) return res.status(400).json({ error: passwordProblem(password) });
   try {
     const info = await db.prepare('INSERT INTO users (name, email, password_hash, role, skills) VALUES (?, ?, ?, ?, ?)')
       .run(name, String(email).toLowerCase().trim(), bcrypt.hashSync(password, 10), role === 'admin' ? 'admin' : 'agent',
@@ -109,6 +131,8 @@ router.patch('/users/:id', requireAdmin, async (req, res) => {
   const user = await db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
   if (!user) return res.status(404).json({ error: 'User not found' });
   const { name, role, is_active, available, password, skills } = req.body || {};
+  // Checked before anything is written, so a rejected password changes nothing.
+  if (password && passwordProblem(password)) return res.status(400).json({ error: passwordProblem(password) });
   // Keep the three-state status coherent when an admin toggles availability.
   const newAvailable = available === undefined ? user.available : (available ? 1 : 0);
   let newStatus = user.status;
@@ -300,6 +324,7 @@ router.post('/conversations/:id/messages', async (req, res) => {
   const mediaUrl = req.body?.media_url || null;
   const mediaType = ['image', 'audio'].includes(req.body?.media_type) ? req.body.media_type : (mediaUrl ? 'image' : null);
   if (!text && !mediaUrl) return res.status(400).json({ error: 'Message text or an attachment is required' });
+  if (mediaUrl && !isUploadPath(mediaUrl)) return res.status(400).json({ error: 'Attach a file uploaded to this app' });
   const contact = await db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id);
 
   // Free-form messages only work within 24h of the customer's last message
@@ -653,6 +678,7 @@ router.get('/settings', requireAdmin, async (req, res) => {
     wa_waba_id: await getSetting('wa_waba_id', ''),
     wa_access_token_set: Boolean(await getSetting('wa_access_token')),
     wa_verify_token: await getSetting('wa_verify_token', ''),
+    wa_app_secret_set: Boolean(process.env.WHATSAPP_APP_SECRET || (await getSetting('wa_app_secret'))),
     anthropic_api_key_set: Boolean((await getSetting('anthropic_api_key')) || process.env.ANTHROPIC_API_KEY),
     data_webhook_url: await getSetting('data_webhook_url', ''),
     data_webhook_secret_set: Boolean(await getSetting('data_webhook_secret')),
@@ -660,12 +686,13 @@ router.get('/settings', requireAdmin, async (req, res) => {
 });
 
 router.put('/settings', requireAdmin, async (req, res) => {
-  const { sandbox_mode, wa_phone_number_id, wa_waba_id, wa_access_token, wa_verify_token, anthropic_api_key, data_webhook_url, data_webhook_secret } = req.body || {};
+  const { sandbox_mode, wa_phone_number_id, wa_waba_id, wa_access_token, wa_verify_token, wa_app_secret, anthropic_api_key, data_webhook_url, data_webhook_secret } = req.body || {};
   if (sandbox_mode !== undefined) await setSetting('sandbox_mode', sandbox_mode ? '1' : '0');
   if (wa_phone_number_id !== undefined) await setSetting('wa_phone_number_id', wa_phone_number_id);
   if (wa_waba_id !== undefined) await setSetting('wa_waba_id', wa_waba_id);
   if (wa_access_token) await setSetting('wa_access_token', wa_access_token);
   if (wa_verify_token !== undefined) await setSetting('wa_verify_token', wa_verify_token);
+  if (wa_app_secret) await setSetting('wa_app_secret', String(wa_app_secret).trim());
   if (anthropic_api_key) await setSetting('anthropic_api_key', anthropic_api_key);
   if (data_webhook_url !== undefined) {
     if (data_webhook_url && !/^https?:\/\//.test(data_webhook_url)) return res.status(400).json({ error: 'Data webhook URL must be an http(s) URL' });
@@ -876,6 +903,7 @@ router.post('/simulator/inbound', async (req, res) => {
   if (!(await isSandbox())) return res.status(400).json({ error: 'Simulator is only available in sandbox mode' });
   const { phone, name, text, media_url, media_type } = req.body || {};
   if (!phone || (!text && !media_url)) return res.status(400).json({ error: 'phone and text (or an attachment) are required' });
+  if (media_url && !isUploadPath(media_url)) return res.status(400).json({ error: 'Attach a file uploaded to this app' });
   const result = await handleInboundMessage({
     waId: phone,
     name,

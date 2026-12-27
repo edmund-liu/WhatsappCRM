@@ -352,6 +352,12 @@ export async function setSetting(key, value) {
   if (!isVolatileSetting(key)) settingsCache.set(key, { value: v, exp: Date.now() + SETTINGS_TTL_MS });
 }
 
+// Atomic "first writer wins", for values several instances may create at once.
+export async function setSettingIfMissing(key, value) {
+  await db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING').run(key, value);
+  settingsCache.delete(key);
+}
+
 // Keep param_map in sync with bodies (covers seeds and older rows).
 for (const t of await db.prepare('SELECT id, body, param_map FROM templates').all()) {
   const map = JSON.stringify(computeParamMap(t.body));
@@ -414,6 +420,19 @@ if (userCount === 0) {
 
   await setSetting('round_robin_cursor', '0');
   await setSetting('sandbox_mode', '1');
+}
+
+// ADMIN_PASSWORD replaces the published demo password on the seeded admin, both
+// on a fresh database and on one that already has it. A password changed in the
+// app is never overwritten.
+const envPassword = process.env.ADMIN_PASSWORD || '';
+if (envPassword && envPassword.length < 8) {
+  console.warn('SECURITY WARNING: ADMIN_PASSWORD is shorter than 8 characters and was ignored.');
+} else if (envPassword) {
+  const admin = await db.prepare("SELECT id, password_hash FROM users WHERE email = 'admin@example.com'").get();
+  if (admin && bcrypt.compareSync('admin123', admin.password_hash)) {
+    await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(envPassword, 10), admin.id);
+  }
 }
 
 // Seed routing skills once (also backfills databases created before

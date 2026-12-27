@@ -149,6 +149,21 @@ Remaining serverless caveats:
 - Uploaded media lives on ephemeral disk unless you add object storage; the database
   itself is fully persistent with Postgres.
 
+## Securing a deployment
+
+Do these before putting the app on a public address. This repository is public, so the
+demo passwords below are public too.
+
+1. **Set `ADMIN_PASSWORD`** (8+ characters). It replaces the demo admin password, unless
+   you have already changed it in the app.
+2. **Change or disable the demo agents** (Ava, Ben) on the Team page.
+3. **Set `JWT_SECRET`** to a long random string.
+4. **Enter the Meta app secret** in Settings (or set `WHATSAPP_APP_SECRET`) before going
+   live, so the webhook only accepts messages signed by Meta.
+
+Sign-in and web chat are rate limited per server instance. Behind your own reverse proxy,
+set `TRUST_PROXY=1` so limits apply to each visitor rather than to the proxy.
+
 ## Going live with the real WhatsApp Cloud API
 
 1. Create a Meta app with the WhatsApp product and get a **Phone Number ID** and permanent
@@ -179,4 +194,7 @@ modules), vanilla-JS SPA, SSE for real-time. Data lives in `data/crm.sqlite`.
 | `PORT`              | HTTP port (default 3000)                 |
 | `DATA_DIR`          | SQLite directory (default `./data`)      |
 | `JWT_SECRET`        | Auth token secret (auto-generated)       |
+| `ADMIN_PASSWORD`    | Replaces the demo admin password         |
+| `WHATSAPP_APP_SECRET` | Verifies webhook signatures (or Settings) |
+| `TRUST_PROXY`       | Number of reverse proxies in front       |
 | `ANTHROPIC_API_KEY` | AI replies (or set via Settings UI)      |

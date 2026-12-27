@@ -6,9 +6,16 @@
 // contact list — no styling, formulas, or multi-sheet resolution.
 import zlib from 'zlib';
 
+// Limits on what an upload may expand to: a small ZIP can otherwise inflate to
+// gigabytes and take the server down.
+const MAX_UNZIPPED = 30 * 1024 * 1024;
+const MAX_COLUMNS = 16384; // Excel's own maximum
+const TOO_BIG = 'The spreadsheet is too large to import';
+
 // ---- ZIP: read central directory and return a map of name -> Buffer ----
 function unzip(buffer) {
   const files = new Map();
+  let budget = MAX_UNZIPPED;
   // End of Central Directory record: signature 0x06054b50, search from the end.
   let eocd = -1;
   for (let i = buffer.length - 22; i >= 0 && i >= buffer.length - 22 - 65536; i--) {
@@ -32,8 +39,21 @@ function unzip(buffer) {
     const lNameLen = buffer.readUInt16LE(localOffset + 26);
     const lExtraLen = buffer.readUInt16LE(localOffset + 28);
     const dataStart = localOffset + 30 + lNameLen + lExtraLen;
-    const raw = buffer.subarray(dataStart, dataStart + compSize);
-    files.set(name, method === 8 ? zlib.inflateRawSync(raw) : Buffer.from(raw));
+    // Only the worksheet and its strings are ever read.
+    if (/^xl\/(sharedStrings\.xml|worksheets\/[^/]*\.xml)$/.test(name)) {
+      const raw = buffer.subarray(dataStart, dataStart + compSize);
+      if (budget <= 0) throw new Error(TOO_BIG);
+      let data;
+      try {
+        data = method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: budget }) : Buffer.from(raw);
+      } catch (err) {
+        if (err.code === 'ERR_BUFFER_TOO_LARGE') throw new Error(TOO_BIG);
+        throw err;
+      }
+      budget -= data.length;
+      if (budget < 0) throw new Error(TOO_BIG);
+      files.set(name, data);
+    }
 
     p += 46 + nameLen + extraLen + commentLen;
   }
@@ -97,6 +117,7 @@ export function readXlsx(buffer) {
         value = vi != null ? decodeEntities(vi) : '';
       }
       const idx = ref ? colIndex(ref) : cells.length;
+      if (idx < 0 || idx >= MAX_COLUMNS) continue;
       cells[idx] = String(value).trim();
     }
     for (let i = 0; i < cells.length; i++) if (cells[i] == null) cells[i] = '';

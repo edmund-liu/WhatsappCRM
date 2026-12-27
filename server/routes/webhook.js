@@ -3,6 +3,7 @@
 // GET  /webhook/whatsapp  -> subscription verification handshake
 // POST /webhook/whatsapp  -> inbound messages + delivery status updates
 import { Router } from 'express';
+import crypto from 'crypto';
 import db, { getSetting, UPLOADS_DIR } from '../db.js';
 import { SERVERLESS } from '../runtime.js';
 import { handleInboundMessage } from '../services/inbound.js';
@@ -15,12 +16,27 @@ router.get('/whatsapp', async (req, res) => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
   if (mode === 'subscribe' && token && token === (await getSetting('wa_verify_token'))) {
-    return res.status(200).send(challenge);
+    return res.status(200).type('text/plain').send(String(challenge ?? ''));
   }
   res.sendStatus(403);
 });
 
+// Meta signs every delivery with the app secret (X-Hub-Signature-256).
+function signedByMeta(req, appSecret) {
+  if (!req.rawBody) {
+    console.error('Webhook rejected: the raw request body was not available to check its signature.');
+    return false;
+  }
+  const expected = Buffer.from('sha256=' + crypto.createHmac('sha256', appSecret).update(req.rawBody).digest('hex'));
+  const given = Buffer.from(String(req.headers['x-hub-signature-256'] || ''));
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
 router.post('/whatsapp', async (req, res) => {
+  const appSecret = process.env.WHATSAPP_APP_SECRET || (await getSetting('wa_app_secret'));
+  if (appSecret && !signedByMeta(req, appSecret)) return res.sendStatus(401);
+  if (!appSecret) console.warn('SECURITY WARNING: webhook accepted without a signature check. Set the Meta app secret in Settings.');
+
   // Always-on servers ack immediately (Meta retries on non-200 and requires a
   // quick response) and process afterwards. Serverless freezes the process
   // once the response is sent, so there the work happens first.

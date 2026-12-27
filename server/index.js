@@ -7,11 +7,21 @@ import chatRouter from './routes/chat.js';
 import { startScheduler } from './services/broadcaster.js';
 import { SERVERLESS } from './runtime.js';
 import { UPLOADS_DIR } from './db.js';
+import { securityHeaders } from './securityHeaders.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 
-app.use(express.json({ limit: '1mb' }));
+app.disable('x-powered-by');
+// How many reverse proxies sit in front of the app. Vercel is one.
+const proxyHops = process.env.VERCEL ? 1 : Number(process.env.TRUST_PROXY) || 0;
+if (proxyHops) app.set('trust proxy', proxyHops);
+app.use(securityHeaders);
+app.use(express.json({
+  limit: '1mb',
+  // Meta signs the exact bytes it sends, so keep them for the webhook.
+  verify: (req, res, buf) => { if (req.originalUrl.startsWith('/webhook')) req.rawBody = buf; },
+}));
 app.use('/api', apiRouter);
 app.use('/webhook', webhookRouter);
 app.use('/chat', chatRouter); // public web-chat channel (widget backend)
