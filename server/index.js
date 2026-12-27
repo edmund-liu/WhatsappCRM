@@ -8,6 +8,7 @@ import { startScheduler } from './services/broadcaster.js';
 import { SERVERLESS } from './runtime.js';
 import { UPLOADS_DIR } from './db.js';
 import { securityHeaders } from './securityHeaders.js';
+import { readJsonBody } from './services/readJsonBody.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -17,11 +18,9 @@ app.disable('x-powered-by');
 const proxyHops = process.env.VERCEL ? 1 : Number(process.env.TRUST_PROXY) || 0;
 if (proxyHops) app.set('trust proxy', proxyHops);
 app.use(securityHeaders);
-app.use(express.json({
-  limit: '1mb',
-  // Meta signs the exact bytes it sends, so keep them for the webhook.
-  verify: (req, res, buf) => { if (req.originalUrl.startsWith('/webhook')) req.rawBody = buf; },
-}));
+// Before the JSON parser: the webhook needs the raw bytes.
+app.use('/webhook', readJsonBody);
+app.use(express.json({ limit: '1mb' }));
 app.use('/api', apiRouter);
 app.use('/webhook', webhookRouter);
 app.use('/chat', chatRouter); // public web-chat channel (widget backend)
